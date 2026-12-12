@@ -152,7 +152,9 @@ jobs:
             digest=$(docker buildx imagetools inspect "$APP_IMAGE" --format '{{json .Manifest}}' | jq -er '.digest')
           fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          ref="${APP_IMAGE%:*}@$digest"
+          ref="${APP_IMAGE%:*}:latest-$ARCH"
+          docker tag "$APP_IMAGE" "$ref"
+          docker push "$ref"
           {
             printf '### Aether VPS | linux/%s\n\n' "$ARCH"
             printf 'Fork commit: %s\n\nImage tag: %s\n\n' "$GITHUB_SHA" "$APP_IMAGE"
