@@ -1,0 +1,162 @@
+name: My Aether VPS Image
+run-name: Build Aether for linux/${{ inputs.arch }}
+
+'on':
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'VPS CPU: x86_64 = amd64; aarch64 = arm64'
+        type: choice
+        required: true
+        default: amd64
+        options: [amd64, arm64]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ARCH: ${{ inputs.arch }}
+
+jobs:
+  compile:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select Rust target and version
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) target=x86_64-unknown-linux-musl ;;
+            arm64) target=aarch64-unknown-linux-musl ;;
+            *) exit 1 ;;
+          esac
+          echo "TARGET=$target" >> "$GITHUB_ENV"
+          echo "AETHER_BUILD_VERSION=fork-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+          echo "AETHER_VERSION=fork-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+          echo 'AETHER_BUILD_TYPE=release' >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build web assets in dependency order
+        run: |
+          set -euo pipefail
+          for dir in aether-vscodex/web frontend; do
+            (cd "$dir" && npm ci --no-audit --no-fund && npm run build)
+          done
+          test -s frontend/dist/index.html
+
+      - name: Install Rust version pinned by the repository
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$version" --profile minimal --target "$TARGET"
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+      - name: Install cross
+        uses: taiki-e/install-action@1ae7257be536a92d9218a6b343dc6e6ba650f7e1
+        with:
+          tool: cross
+      - name: Compile gateway and prepare Dockerfile.app inputs
+        run: |
+          set -euo pipefail
+          if [[ ! -e Cross.toml ]]; then
+            printf '%s\n' '[build.env]' 'passthrough = ["AETHER_BUILD_VERSION", "AETHER_VERSION", "AETHER_BUILD_TYPE"]' > Cross.toml
+          fi
+          cross build --release --locked -p aether-gateway --target "$TARGET"
+          mkdir -p dist/frontend
+          install -m 0755 "target/$TARGET/release/aether-gateway" "dist/aether-gateway-$ARCH"
+          cp -R frontend/dist/. dist/frontend/
+          tar -czf runtime.tar.gz dist
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: runtime-${{ inputs.arch }}
+          path: runtime.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  image:
+    needs: compile
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: runtime-${{ inputs.arch }}
+      - name: Package with the official runtime Dockerfile
+        run: |
+          set -euo pipefail
+          tar -xzf runtime.tar.gz
+          test -x "dist/aether-gateway-$ARCH"
+          test -s dist/frontend/index.html
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/aether-vps"
+          tag="sha-${GITHUB_SHA:0:12}-$ARCH-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --platform "linux/$ARCH" -f Dockerfile.app \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$repo:$tag" .
+          echo "APP_IMAGE=$repo:$tag" >> "$GITHUB_ENV"
+
+      - name: Check migration, container health and homepage on a disposable database
+        run: |
+          set -euo pipefail
+          umask 077
+          # Only the fresh hosted runner gets these temporary values.
+          randkey() { openssl rand -base64 32 | tr -- '+/' '-_' | tr -d '='; }
+          {
+            printf 'JWT_SECRET_KEY=%s\n' "$(randkey)"
+            printf 'ENCRYPTION_KEY=%s\n' "$(randkey)"
+            printf 'DB_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+            printf 'REDIS_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+            printf 'ADMIN_PASSWORD=Aa1!%s\n' "$(openssl rand -hex 16)"
+            printf 'ADMIN_USERNAME=admin123456\nADMIN_EMAIL=admin@example.com\nAPP_PORT=18084\nDB_PORT=15432\nREDIS_PORT=16379\n'
+          } > .env
+          dc=(docker compose -p aether-ci -f docker-compose.yml)
+          "${dc[@]}" config --images | grep -Fx "$APP_IMAGE"
+          "${dc[@]}" up -d --wait --wait-timeout 120 postgres redis
+          "${dc[@]}" run --rm --no-deps -T app --migrate
+          "${dc[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app
+          test "$(docker inspect --format '{{.State.Health.Status}}' aether-app)" = healthy
+          curl -fsS --max-time 15 http://127.0.0.1:18084/ -o "$RUNNER_TEMP/home.html"
+          grep -qi '<html' "$RUNNER_TEMP/home.html"
+          "${dc[@]}" ps
+      - name: Show container status on failure
+        if: failure()
+        run: docker ps -a
+
+      - name: Push the tested image to my GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker push "$APP_IMAGE" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -n 1)
+          if [[ -z "$digest" ]]; then
+            digest=$(docker buildx imagetools inspect "$APP_IMAGE" --format '{{json .Manifest}}' | jq -er '.digest')
+          fi
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          ref="${APP_IMAGE%:*}@$digest"
+          {
+            printf '### Aether VPS | linux/%s\n\n' "$ARCH"
+            printf 'Fork commit: %s\n\nImage tag: %s\n\n' "$GITHUB_SHA" "$APP_IMAGE"
+            printf 'VPS pull (no restart):\n\n    docker pull %s\n\n' "$ref"
+            printf 'Deployment .env (after backup):\n\n    APP_IMAGE=%s\n\n' "$ref"
+            printf 'Fresh database startup passed. Full upstream tests and production upgrades were not tested.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
